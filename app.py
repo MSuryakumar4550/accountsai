@@ -6,8 +6,11 @@ from datetime import datetime
 
 import pandas as pd
 import streamlit as st
+import fitz  # PyMuPDF
+
 from google import genai
 from google.genai import types
+
 from openpyxl import load_workbook
 from openpyxl.styles import Font, PatternFill, Alignment
 from openpyxl.utils import get_column_letter
@@ -52,13 +55,13 @@ with st.sidebar:
     st.header("About")
 
     st.write(
-        "Upload a notebook photo or capture one using your camera. "
-        "Review the extracted figures and export them to Excel."
+        "Upload multiple notebook photographs or a multi-page PDF. "
+        "Review extracted figures and export everything into Excel."
     )
 
     st.caption(
-        "This prototype keeps working data in the current browser "
-        "session and does not intentionally save uploaded images "
+        "Working data is kept in the current Streamlit session. "
+        "This prototype does not intentionally save uploaded images "
         "or extracted rows to a database."
     )
 
@@ -78,14 +81,11 @@ with st.sidebar:
 
 if not api_key:
     st.error(
-        "The application owner has not configured the Gemini API key."
+        "Gemini API key is not configured."
     )
-
     st.info(
-        'Add GEMINI_API_KEY = "your-key" in '
-        "Streamlit Settings → Secrets."
+        'Add GEMINI_API_KEY = "your-key" in Streamlit Settings → Secrets.'
     )
-
     st.stop()
 
 
@@ -100,50 +100,11 @@ if "totals" not in st.session_state:
     st.session_state.totals = None
 
 if "notes" not in st.session_state:
-    st.session_state.notes = ""
+    st.session_state.notes = []
 
 
 # --------------------------------------------------
-# IMAGE UPLOAD AND CAMERA CAPTURE
-# --------------------------------------------------
-
-st.subheader("📷 Add your notebook page")
-
-st.write(
-    "Choose an existing photograph or take a new photograph "
-    "using your device camera."
-)
-
-col1, col2 = st.columns(2)
-
-with col1:
-    st.markdown("### 📁 Upload a photo")
-
-    uploaded = st.file_uploader(
-        "Drag and drop or browse your files",
-        type=["png", "jpg", "jpeg", "webp"],
-        key="file_upload"
-    )
-
-with col2:
-    st.markdown("### 📸 Take a photo")
-
-    camera_photo = st.camera_input(
-        "Capture notebook page",
-        key="camera_upload"
-    )
-
-
-# Use camera photo if available; otherwise use uploaded photo
-image_file = (
-    camera_photo
-    if camera_photo is not None
-    else uploaded
-)
-
-
-# --------------------------------------------------
-# GEMINI IMAGE EXTRACTION
+# GEMINI EXTRACTION
 # --------------------------------------------------
 
 def extract_page(image_bytes, mime_type):
@@ -214,57 +175,221 @@ Rules:
 
 
 # --------------------------------------------------
-# DISPLAY IMAGE AND CONVERT
+# CONVERT PDF INTO PAGE IMAGES
 # --------------------------------------------------
 
-if image_file is not None:
+def pdf_to_images(pdf_bytes):
 
-    st.divider()
-
-    st.subheader("🖼️ Selected notebook photograph")
-
-    st.image(
-        image_file,
-        caption="Notebook page preview",
-        use_container_width=True
+    document = fitz.open(
+        stream=pdf_bytes,
+        filetype="pdf"
     )
 
-    if st.button(
-        "✨ Convert to Excel data",
-        type="primary",
-        use_container_width=True
-    ):
+    pages = []
 
-        try:
+    for page_index, page in enumerate(document):
 
-            with st.spinner(
-                "Reading handwriting using Gemini AI..."
-            ):
+        # Render page at a readable resolution
+        pix = page.get_pixmap(
+            matrix=fitz.Matrix(2, 2),
+            alpha=False
+        )
 
-                result = extract_page(
-                    image_file.getvalue(),
-                    image_file.type or "image/jpeg"
-                )
+        image_bytes = pix.tobytes("png")
 
-            st.session_state.rows = result.get("rows", [])
+        pages.append({
+            "page_number": page_index + 1,
+            "image_bytes": image_bytes,
+            "mime_type": "image/png"
+        })
 
-            st.session_state.totals = result.get("totals", [])
+    document.close()
 
-            st.session_state.notes = result.get("page_notes", "")
-
-            st.success(
-                "Extraction completed! Please verify all figures."
-            )
-
-        except Exception as exc:
-
-            st.error(
-                f"Could not extract this page: {exc}"
-            )
+    return pages
 
 
 # --------------------------------------------------
-# REVIEW EXTRACTED ENTRIES
+# UPLOAD INTERFACE
+# --------------------------------------------------
+
+st.header("📷 Add your notebook pages")
+
+st.write(
+    "Upload 5–10 notebook photographs together, "
+    "or upload one or more multi-page PDF files."
+)
+
+uploaded_files = st.file_uploader(
+    "Drag and drop images or PDF files here",
+    type=["png", "jpg", "jpeg", "webp", "pdf"],
+    accept_multiple_files=True,
+    key="batch_upload"
+)
+
+st.divider()
+
+st.subheader("📸 Or take a photograph")
+
+camera_photo = st.camera_input(
+    "Capture an additional notebook page",
+    key="camera_upload"
+)
+
+
+# --------------------------------------------------
+# PREPARE ALL PAGES
+# --------------------------------------------------
+
+def prepare_pages(files, camera):
+
+    pages = []
+
+    for uploaded_file in files:
+
+        file_bytes = uploaded_file.getvalue()
+        file_name = uploaded_file.name
+
+        if file_name.lower().endswith(".pdf"):
+
+            pdf_pages = pdf_to_images(file_bytes)
+
+            for pdf_page in pdf_pages:
+
+                pages.append({
+                    "source": file_name,
+                    "page_number": pdf_page["page_number"],
+                    "image_bytes": pdf_page["image_bytes"],
+                    "mime_type": pdf_page["mime_type"]
+                })
+
+        else:
+
+            pages.append({
+                "source": file_name,
+                "page_number": 1,
+                "image_bytes": file_bytes,
+                "mime_type": uploaded_file.type or "image/jpeg"
+            })
+
+    if camera is not None:
+
+        pages.append({
+            "source": "Camera photograph",
+            "page_number": 1,
+            "image_bytes": camera.getvalue(),
+            "mime_type": camera.type or "image/jpeg"
+        })
+
+    return pages
+
+
+# --------------------------------------------------
+# BATCH PROCESSING
+# --------------------------------------------------
+
+if uploaded_files or camera_photo:
+
+    try:
+
+        pages = prepare_pages(
+            uploaded_files,
+            camera_photo
+        )
+
+        st.success(
+            f"Ready to process {len(pages)} page(s)."
+        )
+
+        if len(pages) > 30:
+            st.warning(
+                "This prototype is intended for small batches. "
+                "Please upload no more than 30 pages at a time."
+            )
+
+        if st.button(
+            "✨ Process all pages",
+            type="primary",
+            use_container_width=True,
+            disabled=len(pages) == 0 or len(pages) > 30
+        ):
+
+            all_rows = []
+            all_totals = []
+            all_notes = []
+
+            progress = st.progress(0)
+
+            status = st.empty()
+
+            for index, page in enumerate(pages):
+
+                status.write(
+                    f"Reading page {index + 1} of {len(pages)}: "
+                    f"{page['source']}"
+                )
+
+                try:
+
+                    result = extract_page(
+                        page["image_bytes"],
+                        page["mime_type"]
+                    )
+
+                    for row in result.get("rows", []):
+
+                        row["page_number"] = index + 1
+                        row["source_file"] = page["source"]
+
+                        all_rows.append(row)
+
+                    for total in result.get("totals", []):
+
+                        total["page_number"] = index + 1
+                        total["source_file"] = page["source"]
+
+                        all_totals.append(total)
+
+                    all_notes.append({
+                        "page_number": index + 1,
+                        "source_file": page["source"],
+                        "page_notes": result.get("page_notes", "")
+                    })
+
+                except Exception as exc:
+
+                    st.error(
+                        f"Could not process page {index + 1}: {exc}"
+                    )
+
+                    all_notes.append({
+                        "page_number": index + 1,
+                        "source_file": page["source"],
+                        "page_notes": f"Processing failed: {exc}"
+                    })
+
+                progress.progress(
+                    (index + 1) / len(pages)
+                )
+
+            st.session_state.rows = all_rows
+            st.session_state.totals = all_totals
+            st.session_state.notes = all_notes
+
+            status.success(
+                "Batch processing completed. Review every extracted value."
+            )
+
+            st.rerun()
+
+    except Exception as exc:
+
+        st.error(
+            f"Could not prepare uploaded files: {exc}"
+        )
+
+
+# --------------------------------------------------
+# REVIEW ENTRIES
 # --------------------------------------------------
 
 if st.session_state.rows is not None:
@@ -274,15 +399,18 @@ if st.session_state.rows is not None:
     st.header("1. Review extracted entries")
 
     st.warning(
-        "AI transcription can make mistakes. Check every number "
-        "against the original photograph. Unclear values must be "
-        "corrected manually. The lighter right-side figures remain "
-        "separate because their meaning is unknown."
+        "Verify every financial figure against the original pages. "
+        "AI can misread handwriting. The main and right-side amounts "
+        "are kept separate."
     )
 
-    df = pd.DataFrame(st.session_state.rows)
+    df = pd.DataFrame(
+        st.session_state.rows
+    )
 
     cols = [
+        "page_number",
+        "source_file",
         "section",
         "description",
         "quantity",
@@ -303,7 +431,7 @@ if st.session_state.rows is not None:
         df[cols],
         num_rows="dynamic",
         use_container_width=True,
-        key="entries"
+        key="entries_editor"
     )
 
     st.session_state.rows = edited.to_dict(
@@ -311,9 +439,11 @@ if st.session_state.rows is not None:
     )
 
 
-    # --------------------------------------------------
-    # REVIEW TOTALS
-    # --------------------------------------------------
+# --------------------------------------------------
+# REVIEW TOTALS
+# --------------------------------------------------
+
+if st.session_state.rows is not None:
 
     st.divider()
 
@@ -323,45 +453,61 @@ if st.session_state.rows is not None:
         st.session_state.totals or []
     )
 
-    for col in ["label", "amount", "uncertain"]:
+    total_cols = [
+        "page_number",
+        "source_file",
+        "label",
+        "amount",
+        "uncertain"
+    ]
+
+    for col in total_cols:
 
         if col not in tdf.columns:
             tdf[col] = ""
 
     edited_totals = st.data_editor(
-    tdf[["label", "amount", "uncertain"]],
-    num_rows="dynamic",
-    use_container_width=True,
-    key="totals_editor"
-)
+        tdf[total_cols],
+        num_rows="dynamic",
+        use_container_width=True,
+        key="totals_editor"
+    )
 
     st.session_state.totals = edited_totals.to_dict(
         orient="records"
     )
 
 
-    # --------------------------------------------------
-    # NOTES
-    # --------------------------------------------------
+# --------------------------------------------------
+# REVIEW NOTES
+# --------------------------------------------------
+
+if st.session_state.rows is not None:
 
     st.divider()
 
     st.header("3. Page notes")
 
-    st.session_state.notes = st.text_area(
-        "Unclear handwriting or other notes",
-        value=st.session_state.notes,
-        height=120
+    notes_df = pd.DataFrame(
+        st.session_state.notes or []
+    )
+
+    st.dataframe(
+        notes_df,
+        use_container_width=True,
+        hide_index=True
     )
 
 
-    # --------------------------------------------------
-    # EXCEL EXPORT
-    # --------------------------------------------------
+# --------------------------------------------------
+# EXCEL EXPORT
+# --------------------------------------------------
+
+if st.session_state.rows is not None:
 
     st.divider()
 
-    st.header("4. Export Excel workbook")
+    st.header("4. Export combined Excel workbook")
 
     if st.button(
         "📊 Prepare Excel workbook",
@@ -395,25 +541,22 @@ if st.session_state.rows is not None:
                 )
 
                 pd.DataFrame(
-                    [{"Page notes": st.session_state.notes}]
+                    st.session_state.notes
                 ).to_excel(
                     writer,
                     index=False,
-                    sheet_name="Notes"
+                    sheet_name="Page Notes"
                 )
 
             output.seek(0)
 
             wb = load_workbook(output)
 
-            # Format every worksheet
             for ws in wb.worksheets:
 
                 ws.freeze_panes = "A2"
-
                 ws.auto_filter.ref = ws.dimensions
 
-                # Header formatting
                 for cell in ws[1]:
 
                     cell.font = Font(
@@ -431,7 +574,6 @@ if st.session_state.rows is not None:
                         vertical="center"
                     )
 
-                # Automatic column widths
                 for cells in ws.columns:
 
                     width = max(
@@ -449,7 +591,6 @@ if st.session_state.rows is not None:
                         42
                     )
 
-                # Cell alignment
                 for row in ws.iter_rows(min_row=2):
 
                     for cell in row:
@@ -464,7 +605,7 @@ if st.session_state.rows is not None:
             wb.save(final)
 
             st.success(
-                "Your Excel workbook is ready!"
+                "Combined Excel workbook is ready!"
             )
 
             st.download_button(
@@ -483,12 +624,12 @@ if st.session_state.rows is not None:
         except Exception as exc:
 
             st.error(
-                f"Could not prepare Excel workbook: {exc}"
+                f"Could not create Excel workbook: {exc}"
             )
 
 
 # --------------------------------------------------
-# RESET OPTION
+# RESET
 # --------------------------------------------------
 
 if st.session_state.rows is not None:
@@ -496,13 +637,13 @@ if st.session_state.rows is not None:
     st.divider()
 
     if st.button(
-        "🔄 Start a new page",
+        "🔄 Start a new batch",
         use_container_width=True
     ):
 
         st.session_state.rows = None
         st.session_state.totals = None
-        st.session_state.notes = ""
+        st.session_state.notes = []
 
         st.rerun()
 
@@ -514,7 +655,7 @@ if st.session_state.rows is not None:
 st.divider()
 
 st.caption(
-    "AccountsAI | Prototype only. AI transcription can make "
-    "mistakes. Verify all financial values before using or "
-    "sharing the workbook."
+    "AccountsAI | AI transcription can make mistakes. "
+    "Verify all financial values before using or sharing "
+    "the workbook."
 )
