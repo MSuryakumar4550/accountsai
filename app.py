@@ -329,11 +329,11 @@ if st.session_state.rows is not None:
             tdf[col] = ""
 
     edited_totals = st.data_editor(
-        tdf[["label", "amount", "uncertain"]],
-        num_rows="dynamic",
-        use_container_width=True,
-        key="totals"
-    )
+    tdf[["label", "amount", "uncertain"]],
+    num_rows="dynamic",
+    use_container_width=True,
+    key="totals_editor"
+)
 
     st.session_state.totals = edited_totals.to_dict(
         orient="records"
